@@ -1,3 +1,14 @@
+# Row config for hongguo-drama. All fields are optional; out-of-range or
+# wrong-typed values fall back to the defaults instead of failing activation.
+#
+#   mediaKeep     decrypted episodes kept on disk        (1..500,    default 40)
+#   mediaMaxMB    total media cache size cap in MB       (64..51200, default 2048)
+#   coverKeep     cover images kept on disk              (0..10000,  default 800)
+#   listTtlSec    rank/browse/categories cache seconds   (10..3600,  default 300)
+#   detailTtlSec  detail/episodes/danmaku cache seconds  (10..7200,  default 600)
+#   searchTtlSec  search cache seconds                   (10..3600,  default 180)
+#   danmaku       serve the /danmaku endpoint            (bool,      default true)
+#   healthCheck   probe playback once on activation      (bool,      default true)
 - insert:
     - id: hongguo-drama
       name: hongguo-drama

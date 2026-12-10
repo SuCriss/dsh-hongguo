@@ -112,8 +112,54 @@ const MOBILE_UA =
 const DATA_DIR = join(homedir(), '.dsh', 'hongguo-drama')
 const MEDIA_DIR = join(DATA_DIR, 'media')
 const COVER_DIR = join(DATA_DIR, 'covers')
-const MEDIA_KEEP = 40
-const COVER_KEEP = 800
+
+/**
+ * Row config, resolved once per activation. Plain-field validation with clamping —
+ * a wrong type or an out-of-range value falls back to the default instead of
+ * failing activation, so a hand-edited patch can never brick the panel.
+ */
+const SETTINGS_DEFAULTS = {
+  mediaKeep: 40,          // decrypted episodes kept on disk
+  mediaMaxMB: 2048,       // total size cap for the media cache
+  coverKeep: 800,         // cover images kept on disk
+  listTtlSec: 300,        // rank / browse / categories cache lifetime
+  detailTtlSec: 600,      // detail / episodes cache lifetime
+  searchTtlSec: 180,      // search cache lifetime
+  danmaku: true,          // serve the /danmaku endpoint
+  healthCheck: true,      // probe playback once on activation
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value)
+  return Number.isFinite(n) ? Math.min(Math.max(Math.trunc(n), min), max) : fallback
+}
+
+let settings = { ...SETTINGS_DEFAULTS }
+let MEDIA_KEEP = settings.mediaKeep
+let MEDIA_MAX_BYTES = settings.mediaMaxMB * 1024 * 1024
+let COVER_KEEP = settings.coverKeep
+
+function resolveSettings(raw) {
+  const d = SETTINGS_DEFAULTS
+  const input = raw && typeof raw === 'object' ? raw : {}
+  settings = {
+    mediaKeep: clampInt(input.mediaKeep, 1, 500, d.mediaKeep),
+    mediaMaxMB: clampInt(input.mediaMaxMB, 64, 51200, d.mediaMaxMB),
+    coverKeep: clampInt(input.coverKeep, 0, 10000, d.coverKeep),
+    listTtlSec: clampInt(input.listTtlSec, 10, 3600, d.listTtlSec),
+    detailTtlSec: clampInt(input.detailTtlSec, 10, 7200, d.detailTtlSec),
+    searchTtlSec: clampInt(input.searchTtlSec, 10, 3600, d.searchTtlSec),
+    danmaku: typeof input.danmaku === 'boolean' ? input.danmaku : d.danmaku,
+    healthCheck: typeof input.healthCheck === 'boolean' ? input.healthCheck : d.healthCheck,
+  }
+  MEDIA_KEEP = settings.mediaKeep
+  MEDIA_MAX_BYTES = settings.mediaMaxMB * 1024 * 1024
+  COVER_KEEP = settings.coverKeep
+  TTL.rank = settings.listTtlSec * 1000
+  TTL.list = settings.listTtlSec * 1000
+  TTL.search = settings.searchTtlSec * 1000
+  TTL.detail = settings.detailTtlSec * 1000
+}
 
 const CACHE_LIMIT = 240
 const cache = new Map()
@@ -354,6 +400,63 @@ async function retryResolve(episodeId) {
   }
 }
 
+// ------------------------------------------------------------------ health probe
+
+/**
+ * The service has twice tightened its request signing and silently emptied the
+ * playback response for outdated SDKs. Probe one real episode so the panel can
+ * say "the source interface changed, update the plugin" instead of failing every
+ * episode with an opaque error.
+ */
+const health = { state: 'unknown', detail: '', checkedAt: 0 }
+let healthProbe = null
+
+function notePlaybackOutcome(ok, error) {
+  if (ok) {
+    if (health.state !== 'ok') {
+      health.state = 'ok'
+      health.detail = ''
+      health.checkedAt = Date.now()
+    }
+    return
+  }
+  const code = String(error?.code ?? '')
+  const message = String(error?.message ?? error ?? '')
+  // Only signature-shaped failures condemn the SDK; per-episode errors do not.
+  if (code === 'ANONYMOUS_LIMITED' || /anonymous response was empty/i.test(message)) {
+    health.state = 'broken'
+    health.detail = message.slice(0, 200)
+    health.checkedAt = Date.now()
+  }
+}
+
+async function probeHealth() {
+  if (healthProbe) return healthProbe
+  healthProbe = (async () => {
+    try {
+      const page = await (await sdk()).search('重生')
+      const seriesId = page.items?.[0]?.id
+      if (!seriesId) throw new Error('probe search returned no series')
+      const episodes = await (await sdk()).listEpisodes(String(seriesId))
+      const episodeId = episodes.items?.[0]?.id
+      if (!episodeId) throw new Error('probe series has no episodes')
+      await resolvePlaybackModel(String(episodeId))
+      notePlaybackOutcome(true)
+    } catch (error) {
+      notePlaybackOutcome(false, error)
+      if (health.state !== 'broken') {
+        health.state = 'degraded'
+        health.detail = String(error?.message ?? error).slice(0, 200)
+        health.checkedAt = Date.now()
+      }
+    } finally {
+      healthProbe = null
+    }
+    return health
+  })()
+  return healthProbe
+}
+
 /** Prefer 360p: it is the smallest rendition that stays readable at sidebar width. */
 function pickStream(streams, definition) {
   return (
@@ -463,7 +566,6 @@ async function pruneCovers() {
   }
 }
 
-const MEDIA_MAX_BYTES = 2 * 1024 ** 3
 const mediaPending = new Map()
 const mediaReaders = new Map()
 const mediaEvictions = new Map()
@@ -521,6 +623,7 @@ async function ensureMedia(file, episodeId, def) {
     const temp = file + '.part'
     try {
       const { playback, contentKey } = await retryResolve(episodeId)
+      notePlaybackOutcome(true)
       const stream = pickStream(playback.streams, def)
       const response = await fetch(stream.url, {
         headers: { 'user-agent': MOBILE_UA },
@@ -541,6 +644,7 @@ async function ensureMedia(file, episodeId, def) {
       await rename(temp, file)
       scheduleMediaPrune()
     } catch (error) {
+      notePlaybackOutcome(false, error)
       // Never leave a half-written file behind.
       await rm(temp, { force: true }).catch(() => {})
       throw error
@@ -618,7 +722,33 @@ async function serveMedia(request, response, episodeId, definition) {
 async function loadStreams(episodeId) {
   if (!/^[0-9]{1,32}$/.test(String(episodeId))) throw new Error('bad episode id')
   const { playback } = await retryResolve(episodeId)
+  notePlaybackOutcome(true)
   return { definitions: listDefinitions(playback.streams ?? []) }
+}
+
+/** One page of danmaku for an episode, addressed by play position or cursor. */
+async function loadDanmaku(seriesId, episodeId, startMs, cursor) {
+  if (!settings.danmaku) throw new Error('danmaku disabled by config')
+  if (!/^[0-9]{1,32}$/.test(String(seriesId)) || !/^[0-9]{1,32}$/.test(String(episodeId))) {
+    throw new Error('bad danmaku parameters')
+  }
+  const client = await sdk()
+  const options = cursor
+    ? { cursor: String(cursor).slice(0, 512) }
+    : { startMs: Math.max(0, Math.trunc(Number(startMs) || 0)) }
+  const page = await client.listDanmaku(String(seriesId), String(episodeId), options)
+  return {
+    items: (page.items ?? []).map((item) => ({
+      id: String(item.id),
+      text: String(item.text ?? '').slice(0, 200),
+      offsetMs: Number(item.offset_ms ?? 0),
+      likes: Number(item.likes ?? 0),
+    })),
+    startMs: Number(page.start_ms ?? 0),
+    endMs: Number(page.end_ms ?? 0),
+    hasMore: Boolean(page.has_more),
+    cursor: page.cursor ?? '',
+  }
 }
 
 /** Every episode of a series, with the ids the player needs. */
@@ -709,6 +839,27 @@ async function route(request, response) {
       const episodeId = url.searchParams.get('episode_id') ?? url.searchParams.get('episodeId') ?? ''
       return sendJson(response, 200, await loadStreams(episodeId))
     }
+    if (path === '/danmaku') {
+      const seriesId = url.searchParams.get('series_id') ?? ''
+      const episodeId = url.searchParams.get('episode_id') ?? ''
+      const startMs = url.searchParams.get('start_ms') ?? '0'
+      const cursor = url.searchParams.get('cursor') ?? ''
+      const key = 'danmaku:' + episodeId + ':' + (cursor || Math.floor(Number(startMs) / 30000))
+      return sendJson(response, 200, await cached(key, TTL.detail, () =>
+        loadDanmaku(seriesId, episodeId, startMs, cursor),
+      ))
+    }
+    if (path === '/health') {
+      // ?probe=1 forces a fresh probe; otherwise report the last known state.
+      if (url.searchParams.get('probe') === '1' || health.state === 'unknown') {
+        await probeHealth()
+      }
+      return sendJson(response, 200, { ...health, settings: {
+        mediaKeep: settings.mediaKeep,
+        mediaMaxMB: settings.mediaMaxMB,
+        danmaku: settings.danmaku,
+      } })
+    }
     if (path === '/cover') {
       const seriesId = url.searchParams.get('series_id') ?? ''
       if (!SERIES_ID.test(seriesId)) return sendJson(response, 400, { error: 'invalid series id' })
@@ -738,8 +889,16 @@ async function route(request, response) {
   }
 }
 
-export function apply(ctx) {
+export function apply(ctx, config) {
+  resolveSettings(config)
   ctx.effect(() =>
     ctx.webServer.register({ kind: 'prefix', path: ROUTE, handler: route }),
   )
+  if (settings.healthCheck) {
+    // Fire-and-forget: the panel reads /health; activation never waits on the network.
+    ctx.effect(() => {
+      const timer = setTimeout(() => { probeHealth().catch(() => {}) }, 1500)
+      return () => clearTimeout(timer)
+    })
+  }
 }

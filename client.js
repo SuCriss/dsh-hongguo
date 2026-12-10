@@ -141,10 +141,22 @@ window.__ModuleLoader__.load({
 .hg-expand{width:100%;height:26px;margin-top:7px;border-radius:7px;border:1px dashed var(--dsw-alias-border-l1);
   background:transparent;color:var(--dsw-alias-label-secondary);font-size:11.5px;cursor:pointer}
 .hg-expand:hover{border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
-.hg-stage{background:#000;border-radius:10px;overflow:hidden;margin:0 auto;width:100%;display:flex;justify-content:center}
+.hg-stage{background:#000;border-radius:10px;overflow:hidden;margin:0 auto;width:100%;display:flex;justify-content:center;position:relative}
 .hg-stage video{display:block;width:100%;max-height:60vh;background:#000;object-fit:contain}
+.hg-dmlayer{position:absolute;inset:0 0 44px 0;overflow:hidden;pointer-events:none;z-index:1}
+.hg-dm{position:absolute;left:100%;white-space:nowrap;font-size:13px;line-height:1.4;color:#fff;
+  text-shadow:0 1px 2px rgba(0,0,0,.85);will-change:transform;animation:hg-dm-move 9s linear forwards}
+@keyframes hg-dm-move{from{transform:translateX(0)}to{transform:translateX(calc(-100vw - 100%))}}
+video::-webkit-media-controls-panel{z-index:2}
 .hg-lock{font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);padding:8px 10px;
   border-radius:9px;background:var(--dsw-alias-bg-layer-2);margin-bottom:6px}
+.hg-health{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:11.5px;line-height:1.5;
+  color:var(--dsw-alias-state-warn-primary);background:var(--dsw-alias-bg-layer-2);
+  border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}
+.hg-health span{flex:1;min-width:0}
+.hg-healthbtn{height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1);
+  background:transparent;color:var(--dsw-alias-label-primary);font-size:11px;cursor:pointer;white-space:nowrap}
+.hg-healthbtn:hover{border-color:var(--dsw-alias-border-l2)}
 .hg-playbar{display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap}
 .hg-playbar .hg-cmeta{flex:1;min-width:0}
 .hg-defsel{height:24px;padding:0 4px;border-radius:7px;border:1px solid var(--dsw-alias-border-l1);
@@ -734,6 +746,113 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Danmaku preference outlives the panel; default on. */
+    const DANMAKU_KEY = 'hongguo-drama:danmaku'
+
+    function readDanmakuPref() {
+      try {
+        return localStorage.getItem(DANMAKU_KEY) !== '0'
+      } catch {
+        return true
+      }
+    }
+
+    /**
+     * Scrolling comment overlay. Pages come from the Host in 30s play-time segments;
+     * a rAF loop spawns each comment once when the playhead reaches its offset.
+     * Lanes are reused round-robin; overflow comments are dropped, never queued.
+     */
+    function DanmakuLayer(props) {
+      const { seriesId, episodeId, videoRef, enabled } = props
+      const layerRef = useRef(null)
+      const pool = useRef(new Map())       // id -> {text, offsetMs}
+      const spawned = useRef(new Set())
+      const fetching = useRef(false)
+      const cursor = useRef('')
+      const hasMore = useRef(true)
+      const lastFetchAt = useRef(-1e9)
+
+      // Reset per episode.
+      useEffect(() => {
+        pool.current = new Map()
+        spawned.current = new Set()
+        cursor.current = ''
+        hasMore.current = true
+        lastFetchAt.current = -1e9
+        const layer = layerRef.current
+        if (layer) layer.textContent = ''
+      }, [episodeId])
+
+      // Fetch the segment covering the playhead (and one lookahead via has_more).
+      useEffect(() => {
+        if (!enabled || !episodeId) return undefined
+        let live = true
+        const tick = () => {
+          const video = videoRef.current
+          if (!video || video.paused || fetching.current || !hasMore.current) return
+          const nowMs = video.currentTime * 1000
+          if (nowMs - lastFetchAt.current < 25000 && lastFetchAt.current >= 0) return
+          fetching.current = true
+          lastFetchAt.current = nowMs
+          const query = cursor.current
+            ? '&cursor=' + encodeURIComponent(cursor.current)
+            : '&start_ms=' + Math.max(0, Math.trunc(nowMs))
+          getJson('/danmaku?series_id=' + seriesId + '&episode_id=' + episodeId + query, 10 * 60 * 1000)
+            .then((page) => {
+              if (!live) return
+              for (const item of page.items ?? []) {
+                if (!pool.current.has(item.id)) pool.current.set(item.id, item)
+              }
+              cursor.current = page.cursor ?? ''
+              hasMore.current = Boolean(page.hasMore && page.cursor)
+            })
+            .catch(() => { hasMore.current = false })
+            .finally(() => { fetching.current = false })
+        }
+        const timer = setInterval(tick, 1000)
+        return () => { live = false; clearInterval(timer) }
+      }, [enabled, episodeId, seriesId, videoRef])
+
+      // Spawn loop: move nothing (CSS animation does), only append due comments.
+      useEffect(() => {
+        if (!enabled) {
+          const layer = layerRef.current
+          if (layer) layer.textContent = ''
+          return undefined
+        }
+        let raf = 0
+        let lane = 0
+        const LANES = 6
+        const spawn = () => {
+          raf = requestAnimationFrame(spawn)
+          const video = videoRef.current
+          const layer = layerRef.current
+          if (!video || !layer || video.paused || video.readyState < 2) return
+          const nowMs = video.currentTime * 1000
+          for (const item of pool.current.values()) {
+            if (spawned.current.has(item.id)) continue
+            if (item.offsetMs > nowMs || nowMs - item.offsetMs > 4000) {
+              if (item.offsetMs <= nowMs) spawned.current.add(item.id) // stale: skip
+              continue
+            }
+            spawned.current.add(item.id)
+            const el = document.createElement('span')
+            el.className = 'hg-dm'
+            el.textContent = item.text
+            el.style.top = (4 + (lane % LANES) * 13) + '%'
+            lane += 1
+            el.addEventListener('animationend', () => el.remove(), { once: true })
+            layer.appendChild(el)
+            if (layer.childElementCount > 40) layer.firstElementChild?.remove()
+          }
+        }
+        raf = requestAnimationFrame(spawn)
+        return () => cancelAnimationFrame(raf)
+      }, [enabled, episodeId, videoRef])
+
+      return h('div', { ref: layerRef, className: 'hg-dmlayer', 'aria-hidden': true })
+    }
+
     function Player(props) {
       const { series, episodes, index, onSelect, onBack, startTime, onProgress } = props
       const [failed, setFailed] = useState(false)
@@ -742,6 +861,7 @@ window.__ModuleLoader__.load({
       const [definition, setDefinition] = useState(readDefinition)
       const [definitions, setDefinitions] = useState([])
       const [readySource, setReadySource] = useState('')
+      const [danmakuOn, setDanmakuOn] = useState(readDanmakuPref)
       const episode = episodes[index]
       const hasNext = index + 1 < episodes.length
       const videoRef = useRef(null)
@@ -793,6 +913,18 @@ window.__ModuleLoader__.load({
           const next = !value
           try {
             localStorage.setItem(AUTONEXT_KEY, next ? '1' : '0')
+          } catch {
+            /* Private mode: the choice lasts for this panel only. */
+          }
+          return next
+        })
+      }, [])
+
+      const toggleDanmaku = useCallback(() => {
+        setDanmakuOn((value) => {
+          const next = !value
+          try {
+            localStorage.setItem(DANMAKU_KEY, next ? '1' : '0')
           } catch {
             /* Private mode: the choice lasts for this panel only. */
           }
@@ -888,6 +1020,17 @@ window.__ModuleLoader__.load({
             {
               className: 'hg-toggle',
               type: 'button',
+              'data-on': danmakuOn ? '1' : '0',
+              onClick: toggleDanmaku,
+              title: '弹幕开关',
+            },
+            danmakuOn ? '弹幕：开' : '弹幕：关',
+          ),
+          h(
+            'button',
+            {
+              className: 'hg-toggle',
+              type: 'button',
               'data-on': autoNext ? '1' : '0',
               onClick: toggleAutoNext,
               title: '播完自动播放下一集',
@@ -909,6 +1052,12 @@ window.__ModuleLoader__.load({
             onLoadedMetadata: handleLoadedMetadata,
             onTimeUpdate: saveProgress,
             onPause: saveProgress,
+          }),
+          h(DanmakuLayer, {
+            seriesId: series.seriesId,
+            episodeId: episode.id,
+            videoRef,
+            enabled: danmakuOn && readySource === source,
           }),
         ),
         readySource !== source && !failed
@@ -941,6 +1090,23 @@ window.__ModuleLoader__.load({
       const [query, setQuery] = useState('')
       const [draft, setDraft] = useState('')
       const [history, setHistory] = useState(readHistory)
+      const [health, setHealth] = useState(null)
+
+      // One health read per panel mount; the Host probes on activation.
+      useEffect(() => {
+        let live = true
+        getJson('/health', 60 * 1000)
+          .then((payload) => { if (live) setHealth(payload) })
+          .catch(() => {})
+        return () => { live = false }
+      }, [])
+
+      const recheckHealth = useCallback(() => {
+        setHealth(null)
+        getJson('/health?probe=1', 0)
+          .then((payload) => setHealth(payload))
+          .catch(() => setHealth({ state: 'degraded', detail: '健康检查请求失败' }))
+      }, [])
 
       const openSeries = useCallback((item) => {
         setRoute((prev) => ({
@@ -998,6 +1164,20 @@ window.__ModuleLoader__.load({
         { className: 'hg-root' },
         // Rendered as a React element so unmounting removes the rules with the panel.
         h('style', { 'data-hongguo-drama': '' }, CSS),
+        health && (health.state === 'broken' || health.state === 'degraded')
+          ? h(
+              'div',
+              { className: 'hg-health', role: 'alert' },
+              h(
+                'span',
+                null,
+                health.state === 'broken'
+                  ? '片源接口可能已升级，当前版本取不到播放地址。请更新插件（dsh plugin add github:SuCriss/dsh-hongguo）。'
+                  : '片源服务暂时异常：' + (health.detail || '未知原因'),
+              ),
+              h('button', { className: 'hg-healthbtn', type: 'button', onClick: recheckHealth }, '重新检测'),
+            )
+          : null,
         h(
           'header',
           { className: 'hg-head' },
