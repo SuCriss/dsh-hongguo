@@ -76,10 +76,14 @@ Host 侧另有两层内存缓存：接口结果 5–10 分钟，前端 90 秒，
 本项目仅供学习与研究，不提供、不分发任何视频内容，也不绕过任何付费机制。所有请求以匿名设备身份发往官方服务，内容版权归权利人所有。请勿用于商业用途。
 ## vendor/openhongguo 的版本来源
 
-2026-11-10 起红果播放接口 POST /novel/player/video_model/v1/ 开始校验真实的
-x-argus / x-ladon 签名，旧版 SDK 的占位签名会被回 200 空响应（表现为
-openhongguo: anonymous response was empty，所有新注册的匿名设备都拿不到片源）。
+vendor 目录是 npm `openhongguo@0.4.1`（2026-11-24 发布）的原样拷贝，随包分发、安装零依赖。
 
-endor/openhongguo 因此改为用 openhongguo 仓库 main（含 PR #7 ix: 播放接口补上真正的
-Argus/Ladon 签名）在本地用 Go 1.27.4 重建的产物：dist/openhongguo.wasm 7,017,244 B。
-npm 上最新的 0.2.0（2026-11-04）仍早于此修复。
+签名对抗的历史：2026-11-10 起红果播放接口开始校验真实 x-argus / x-ladon 签名，
+0.2.0 的占位签名被回 200 空响应；11-12 曾用本地重建的 main 产物（Argus 551 + Ladon 34）
+临时恢复。随后服务端再升级，改走 `multi_video_model/player/v1` 并校验 x-medusa，
+旧产物再次全量失效（anonymous response was empty）。0.4.x 按 v04.10.03 SDK 重写了
+medusa 签名（上游 11-18 / 11-23 的提交），实测搜索、分集、取流、解密全链路恢复。
+
+升级方法：`npm pack openhongguo@latest` 解包后整体替换 vendor/openhongguo/，
+跑一遍 /streams 与 /media 验证即可；API 面（createClient / search / listEpisodes /
+resolvePlayback / resetDevice）自 0.2 起保持兼容。

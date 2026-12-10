@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
     const CLIENT_CACHE_LIMIT = 200
     const clientCache = new Map()
 
-    function getJson(path, ttl = CLIENT_TTL) {
+    function getJson(path, ttl = CLIENT_TTL, validate) {
       const now = Date.now()
       const hit = clientCache.get(path)
       if (hit && now - hit.at < ttl) return hit.value
@@ -38,13 +38,9 @@ window.__ModuleLoader__.load({
         if (oldestKey !== null) clientCache.delete(oldestKey)
       }
       const pending = fetch(API + path).then(async (response) => {
-        let payload
-        try {
-          payload = await response.json()
-        } catch {
-          payload = { error: 'HTTP ' + response.status }
-        }
+        const payload = await response.json().catch(() => null)
         if (!response.ok) throw new Error(payload?.error ?? 'HTTP ' + response.status)
+        if (!payload || (validate && !validate(payload))) throw new Error('返回数据格式异常')
         return payload
       })
       clientCache.set(path, { at: now, value: pending })
@@ -262,12 +258,11 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const coverUrl = (id) => API + '/cover?series_id=' + encodeURIComponent(id)
+
     function Cover(props) {
-      const { src, label } = props
-      // Covers go through the Host proxy so the page never depends on the CDN origin.
-      const proxied = src
-        ? API + '/cover?url=' + encodeURIComponent(src)
-        : null
+      const { id, label } = props
+      const proxied = id ? coverUrl(id) : null
       return h(
         'div',
         { className: 'hg-cover' },
@@ -281,7 +276,7 @@ window.__ModuleLoader__.load({
       return h(
         'button',
         { className: 'hg-card', type: 'button', onClick: () => onOpen(item) },
-        h(Cover, { src: item.cover, label: item.episodeLabel || null }),
+        h(Cover, { id: item.hasCover && item.seriesId, label: item.episodeLabel || null }),
         h('div', { className: 'hg-cname', title: item.title }, item.title),
         h(
           'div',
@@ -332,7 +327,7 @@ window.__ModuleLoader__.load({
       return h(
         'button',
         { className: 'hg-histitem', type: 'button', title: entry.title, onClick: () => onResume(entry) },
-        h(Cover, { src: entry.cover, label: '第 ' + (entry.index + 1) + ' 集' }),
+        h(Cover, { id: entry.seriesId, label: '第 ' + (entry.index + 1) + ' 集' }),
         h('div', { className: 'hg-cname' }, entry.title),
         h('div', { className: 'hg-histprog' }, h('i', { style: { width: Math.round(ratio * 100) + '%' } })),
         h(
@@ -409,10 +404,15 @@ window.__ModuleLoader__.load({
         }
       }, [source, categories])
 
-      const switchSource = useCallback((next) => {
-        setSource(next)
-        setSub(next === 'rank' ? 'hot-drama' : '')
-      }, [])
+      const selection = useRef(null)
+      const selectList = (nextSource, nextSub) => {
+        if (source === nextSource && sub === nextSub) return
+        selection.current = null
+        setMoreLoading(false)
+        setLoading(true)
+        setSource(nextSource)
+        setSub(nextSub)
+      }
 
       useEffect(() => {
         let live = true
@@ -421,32 +421,45 @@ window.__ModuleLoader__.load({
         setItems([])
         setPage(1)
         setHasMore(false)
+        const current = { more: false }
+        selection.current = current
+        const active = () => live && selection.current === current
         getJson(listUrl(source, sub, 1))
           .then((payload) => {
-            if (!live) return
+            if (!active()) return
             setItems(payload.items ?? [])
             setHasMore(Boolean(payload.hasMore))
           })
-          .catch((cause) => live && setError(String(cause?.message ?? cause)))
-          .finally(() => live && setLoading(false))
+          .catch((cause) => active() && setError(String(cause?.message ?? cause)))
+          .finally(() => active() && setLoading(false))
         return () => {
           live = false
+          if (selection.current === current) selection.current = null
         }
       }, [source, sub])
 
       const loadMore = useCallback(() => {
-        if (moreLoading) return
+        const current = selection.current
+        if (!current || current.more) return
+        current.more = true
+        const active = () => selection.current === current
         const next = page + 1
         setMoreLoading(true)
+        setError('')
         getJson(listUrl(source, sub, next))
           .then((payload) => {
+            if (!active()) return
             setItems((prev) => prev.concat(payload.items ?? []))
             setHasMore(Boolean(payload.hasMore))
             setPage(next)
           })
-          .catch((cause) => setError(String(cause?.message ?? cause)))
-          .finally(() => setMoreLoading(false))
-      }, [moreLoading, page, source, sub])
+          .catch((cause) => active() && setError(String(cause?.message ?? cause)))
+          .finally(() => {
+            if (!active()) return
+            current.more = false
+            setMoreLoading(false)
+          })
+      }, [page, source, sub])
 
       const subItems = subItemsOf(source, categories)
 
@@ -464,7 +477,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'hg-tab',
                 'data-active': source === each.id ? '1' : '0',
-                onClick: () => switchSource(each.id),
+                onClick: () => selectList(each.id, each.id === 'rank' ? 'hot-drama' : ''),
               },
               each.name,
             ),
@@ -482,7 +495,7 @@ window.__ModuleLoader__.load({
                     type: 'button',
                     className: 'hg-sub',
                     'data-active': sub === each.key ? '1' : '0',
-                    onClick: () => setSub(each.key),
+                    onClick: () => selectList(source, each.key),
                   },
                   each.name,
                 ),
@@ -509,7 +522,7 @@ window.__ModuleLoader__.load({
                   disabled: !hasMore || moreLoading,
                   onClick: loadMore,
                 },
-                moreLoading ? '加载中…' : hasMore ? '加载更多' : '没有更多了',
+                moreLoading ? '加载中…' : hasMore ? (error ? '重试加载更多' : '加载更多') : '没有更多了',
               ),
             )
           : null,
@@ -518,6 +531,8 @@ window.__ModuleLoader__.load({
 
     function Search(props) {
       const { query, onOpen } = props
+      const [moreError, setMoreError] = useState('')
+      const moreRequest = useRef(null)
       const [state, setState] = useState({ items: [], hasMore: false, total: 0 })
       const [error, setError] = useState('')
       const [loading, setLoading] = useState(true)
@@ -538,15 +553,20 @@ window.__ModuleLoader__.load({
           .finally(() => live && setLoading(false))
         return () => {
           live = false
+          moreRequest.current = null
         }
       }, [query])
 
       const more = useCallback(() => {
-        if (moreLoading) return
+        if (moreRequest.current) return
         const next = page + 1
         setMoreLoading(true)
-        getJson('/search?q=' + encodeURIComponent(query) + '&page=' + next)
-          .then((payload) => {
+        setMoreError('')
+        const request = getJson('/search?q=' + encodeURIComponent(query) + '&page=' + next)
+        moreRequest.current = request
+        const active = () => moreRequest.current === request
+        request.then((payload) => {
+            if (!active()) return
             setState((prev) => ({
               items: prev.items.concat(payload.items ?? []),
               hasMore: Boolean(payload.hasMore),
@@ -554,9 +574,13 @@ window.__ModuleLoader__.load({
             }))
             setPage(next)
           })
-          .catch((cause) => setError(String(cause?.message ?? cause)))
-          .finally(() => setMoreLoading(false))
-      }, [moreLoading, page, query])
+          .catch((cause) => active() && setMoreError(String(cause?.message ?? cause)))
+          .finally(() => {
+            if (!active()) return
+            moreRequest.current = null
+            setMoreLoading(false)
+          })
+      }, [page, query])
 
       if (loading) return h('div', { className: 'hg-empty' }, '正在搜索「' + query + '」…')
       if (error) return h('div', { className: 'hg-err' }, '搜索失败：' + error)
@@ -571,6 +595,7 @@ window.__ModuleLoader__.load({
           { className: 'hg-grid', style: { marginTop: 10 } },
           state.items.map((item) => h(Card, { key: item.seriesId, item, onOpen })),
         ),
+        moreError ? h('div', { className: 'hg-err', role: 'status' }, '加载更多失败：' + moreError) : null,
         state.hasMore
           ? h(
               'div',
@@ -583,7 +608,7 @@ window.__ModuleLoader__.load({
                   disabled: moreLoading,
                   onClick: more,
                 },
-                moreLoading ? '加载中…' : '加载更多',
+                moreLoading ? '加载中…' : moreError ? '重试加载更多' : '加载更多',
               ),
             )
           : null,
@@ -593,38 +618,50 @@ window.__ModuleLoader__.load({
     function Detail(props) {
       const { seriesId, onPlay, onBack, resume } = props
       const [series, setSeries] = useState(null)
-      const [episodes, setEpisodes] = useState([])
+      const [episodeState, setEpisodeState] = useState({ status: 'loading', items: [] })
+      const [episodeAttempt, setEpisodeAttempt] = useState(0)
+      const episodes = episodeState.items
       const [error, setError] = useState('')
       const resumed = useRef(false)
 
       useEffect(() => {
         let live = true
         setSeries(null)
-        setEpisodes([])
         setError('')
         getJson('/detail?series_id=' + encodeURIComponent(seriesId))
           .then((payload) => {
             if (live) setSeries(payload.series)
           })
           .catch((cause) => live && setError(String(cause?.message ?? cause)))
-        // Episodes come from the SDK: the web page only publishes the first few.
-        getJson('/episodes?series_id=' + encodeURIComponent(seriesId))
+        return () => { live = false }
+      }, [seriesId])
+
+      useEffect(() => {
+        let live = true
+        setEpisodeState({ status: 'loading', items: [] })
+        const path = '/episodes?series_id=' + encodeURIComponent(seriesId)
+        getJson(path, CLIENT_TTL, (payload) => Array.isArray(payload.items))
           .then((payload) => {
-            if (live) setEpisodes(payload.items ?? [])
+            if (!live) return
+            setEpisodeState({ status: 'ready', items: payload.items })
           })
-          .catch(() => {})
+          .catch((cause) => {
+            if (live) setEpisodeState({ status: 'error', items: [], error: String(cause?.message ?? cause) })
+          })
         return () => {
           live = false
         }
-      }, [seriesId])
+      }, [seriesId, episodeAttempt])
 
       // Coming from 继续观看: jump straight to the recorded episode and second.
       useEffect(() => {
         if (!resume || resumed.current) return
         if (!series || episodes.length === 0) return
         resumed.current = true
-        const at = Math.min(Math.max(Number(resume.index) || 0, 0), episodes.length - 1)
-        onPlay(series, episodes, at, Number(resume.time) || 0)
+        const fallback = Math.min(Math.max(Math.trunc(Number(resume.index) || 0), 0), episodes.length - 1)
+        const matched = resume.episodeId == null ? -1 : episodes.findIndex((item) => item.id === String(resume.episodeId))
+        const time = resume.episodeId == null || matched >= 0 ? Number(resume.time) || 0 : 0
+        onPlay(series, episodes, matched >= 0 ? matched : fallback, time)
       }, [resume, series, episodes, onPlay])
 
       if (error) return h('div', { className: 'hg-err' }, '加载失败：' + error)
@@ -637,7 +674,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'hg-detail' },
-          h(Cover, { src: series.cover }),
+          h(Cover, { id: series.hasCover && series.seriesId }),
           h(
             'div',
             { className: 'hg-dmeta' },
@@ -658,12 +695,20 @@ window.__ModuleLoader__.load({
           { className: 'hg-sec' },
           episodes.length ? '选集 · 共 ' + episodes.length + ' 集' : '选集',
         ),
-        episodes.length === 0
-          ? h('div', { className: 'hg-cmeta' }, '正在获取分集…')
-          : h(EpisodeGrid, {
-              episodes,
-              onPick: (index) => onPlay(series, episodes, index),
-            }),
+        episodeState.status === 'loading'
+          ? h('div', { className: 'hg-cmeta', role: 'status' }, '正在获取分集…')
+          : episodeState.status === 'error'
+            ? h('div', null,
+                h('div', { className: 'hg-err', role: 'status' }, '分集加载失败：' + episodeState.error),
+                h('button', {
+                  className: 'hg-btn',
+                  type: 'button',
+                  onClick: () => setEpisodeAttempt((attempt) => attempt + 1),
+                }, '重试分集'),
+              )
+            : episodes.length === 0
+              ? h('div', { className: 'hg-cmeta', role: 'status' }, '暂无分集')
+              : h(EpisodeGrid, { episodes, onPick: (index) => onPlay(series, episodes, index) }),
       )
     }
 
@@ -696,15 +741,15 @@ window.__ModuleLoader__.load({
       const [finished, setFinished] = useState(false)
       const [definition, setDefinition] = useState(readDefinition)
       const [definitions, setDefinitions] = useState([])
+      const [readySource, setReadySource] = useState('')
       const episode = episodes[index]
       const hasNext = index + 1 < episodes.length
       const videoRef = useRef(null)
-      // The <video> element stays mounted across episodes and quality switches, so a
-      // native fullscreen session survives the change: fullscreen is bound to the
-      // element, not to its source. Re-requesting it from script cannot work, because
-      // browsers reject requestFullscreen() without a user gesture.
-      const resumePending = useRef(true)
-      const wasFullscreen = useRef(false)
+      const source = episode ? API + '/media?episode_id=' + encodeURIComponent(episode.id) +
+        '&definition=' + encodeURIComponent(definition) : ''
+      const transition = useRef(null)
+      const qualityIntent = useRef(null)
+      const lastSaved = useRef(0)
 
       useEffect(() => {
         setFailed(false)
@@ -725,17 +770,23 @@ window.__ModuleLoader__.load({
         }
       }, [episode?.id])
 
-      const pickDefinition = useCallback((next) => {
-        setDefinition((current) => {
-          if (current === next) return current
-          try {
-            localStorage.setItem(DEFINITION_KEY, next)
-          } catch {
-            /* Private mode: the choice lasts for this panel only. */
-          }
-          return next
-        })
-      }, [])
+      function pickDefinition(next) {
+        if (next === definition || !episode) return
+        const video = videoRef.current
+        const pending = transition.current
+        const intent = qualityIntent.current ?? pending
+        qualityIntent.current = {
+          episodeId: episode.id,
+          time: intent?.episodeId === episode.id ? intent.time : (video?.currentTime ?? 0),
+          play: intent?.episodeId === episode.id ? intent.play : Boolean(video && !video.paused && !video.ended),
+        }
+        try {
+          localStorage.setItem(DEFINITION_KEY, next)
+        } catch {
+          /* The choice still lasts for this panel. */
+        }
+        setDefinition(next)
+      }
 
       const toggleAutoNext = useCallback(() => {
         setAutoNext((value) => {
@@ -756,80 +807,43 @@ window.__ModuleLoader__.load({
         onSelect(series, episodes, index + 1)
       }, [autoNext, hasNext, onSelect, series, episodes, index])
 
-      /** Resume from 继续观看 once, on the first metadata of this player. */
-      const handleLoadedMetadata = useCallback(
-        (event) => {
-          if (!resumePending.current) return
-          resumePending.current = false
-          const video = event.currentTarget
-          const target = Number(startTime) || 0
-          if (target <= 0 || !Number.isFinite(video.duration)) return
-          if (target >= video.duration - 2) return
-          try {
-            video.currentTime = target
-          } catch {
-            /* Some decoders refuse an early seek; playback simply starts at 0. */
-          }
-        },
-        [startTime],
-      )
-
-      /** Point the mounted element at the new source and keep playing. */
-      const appliedSource = useRef(null)
+      // Keep the video element mounted so changing sources preserves native controls and fullscreen.
       useEffect(() => {
         const video = videoRef.current
-        if (!video || !episode) return
-        const key = episode.id + ':' + definition
-        if (appliedSource.current === null) {
-          // First mount: the src attribute and autoPlay already did the work.
-          appliedSource.current = key
-          return
-        }
-        if (appliedSource.current === key) return
-        appliedSource.current = key
-        try {
-          video.load()
-        } catch {
-          /* Attribute change already triggered a load. */
-        }
-        const play = video.play()
-        if (play && typeof play.catch === 'function') play.catch(() => {})
-        // Best effort for engines that still drop fullscreen on a source change.
-        if (!wasFullscreen.current) return
-        const stillFull =
-          document.fullscreenElement === video || video.webkitDisplayingFullscreen === true
-        if (stillFull) return
-        try {
-          if (video.requestFullscreen) video.requestFullscreen()
-          else if (video.webkitRequestFullscreen) video.webkitRequestFullscreen()
-        } catch {
-          /* Outside a user gesture: stay inline until the next click. */
-        }
-      }, [episode?.id, definition])
+        if (!video || !source) return
+        const intent = qualityIntent.current
+        qualityIntent.current = null
+        const next = intent?.episodeId === episode.id ? intent : { time: startTime, play: true }
+        transition.current = { episodeId: episode.id, source, time: next.time, play: next.play }
+        lastSaved.current = 0
+        setReadySource('')
+        video.src = source
+      }, [source, episode?.id, startTime])
 
-      /** Remember whether the player itself is the fullscreen element. */
-      useEffect(() => {
-        const sync = () => {
-          const video = videoRef.current
-          wasFullscreen.current = Boolean(
-            video && (document.fullscreenElement === video || video.webkitDisplayingFullscreen === true),
-          )
+      function handleLoadedMetadata(event) {
+        const video = event.currentTarget
+        const pending = transition.current
+        if (pending?.source !== source || video.currentSrc !== video.src) return
+        const time = Number(pending.time) || 0
+        if (time > 0 && Number.isFinite(video.duration) && video.duration > 0) {
+          try {
+            video.currentTime = Math.min(time, Math.max(0, video.duration - 0.25))
+          } catch {
+            /* The browser may reject seeking before the media is ready. */
+          }
         }
-        document.addEventListener('fullscreenchange', sync)
-        document.addEventListener('webkitfullscreenchange', sync)
-        return () => {
-          document.removeEventListener('fullscreenchange', sync)
-          document.removeEventListener('webkitfullscreenchange', sync)
-        }
-      }, [])
+        transition.current = null
+        setReadySource(source)
+        if (pending.play) video.play().catch(() => {})
+        else video.pause()
+      }
 
       /** Write the watch position at most every 5s, and immediately on pause. */
-      const lastSaved = useRef(0)
       const saveProgress = useCallback(
         (event) => {
           if (!onProgress || !episode) return
           const video = event.currentTarget
-          if (!Number.isFinite(video.currentTime)) return
+          if (transition.current || !video.currentSrc || video.currentSrc !== video.src || video.readyState < 1 || !Number.isFinite(video.currentTime)) return
           const now = Date.now()
           if (event.type === 'timeupdate' && now - lastSaved.current < 5000) return
           lastSaved.current = now
@@ -886,11 +900,10 @@ window.__ModuleLoader__.load({
           { className: 'hg-stage' },
           h('video', {
             ref: videoRef,
-            src: API + '/media?episode_id=' + episode.id + '&definition=' + encodeURIComponent(definition),
-            controls: true,
-            autoPlay: true,
+            controls: readySource === source,
+            preload: 'metadata',
             playsInline: true,
-            poster: API + '/cover?url=' + encodeURIComponent(series.cover),
+            poster: series.hasCover ? coverUrl(series.seriesId) : undefined,
             onError: () => setFailed(true),
             onEnded: handleEnded,
             onLoadedMetadata: handleLoadedMetadata,
@@ -898,6 +911,9 @@ window.__ModuleLoader__.load({
             onPause: saveProgress,
           }),
         ),
+        readySource !== source && !failed
+          ? h('div', { className: 'hg-lock', role: 'status' }, '正在加载片源…')
+          : null,
         failed
           ? h(
               'div',
@@ -915,7 +931,7 @@ window.__ModuleLoader__.load({
         h(EpisodeGrid, {
           episodes,
           current: index,
-          onPick: (at) => onSelect(series, episodes, at),
+          onPick: (at) => { if (at !== index) onSelect(series, episodes, at) },
         }),
       )
     }
@@ -948,7 +964,7 @@ window.__ModuleLoader__.load({
         setRoute((prev) => ({
           name: 'detail',
           seriesId: entry.seriesId,
-          resume: { index: Number(entry.index) || 0, time: Number(entry.position) || 0 },
+          resume: { episodeId: entry.episodeId, index: entry.index, time: entry.position },
           from: prev.name === 'history' ? 'history' : 'home',
         }))
       }, [])
@@ -1030,9 +1046,10 @@ window.__ModuleLoader__.load({
           route.name === 'history'
             ? h(HistoryView, { history, onResume: resumeEntry, onRemove: removeEntry, onClear: clearHistory })
             : route.name === 'search'
-              ? h(Search, { query, onOpen: openSeries })
+              ? h(Search, { key: query, query, onOpen: openSeries })
               : route.name === 'detail'
                 ? h(Detail, {
+                    key: route.seriesId,
                     seriesId: route.seriesId,
                     resume: route.resume ?? null,
                     onPlay: openEpisode,

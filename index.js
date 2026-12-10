@@ -11,7 +11,8 @@
  * and the page only sees same-origin URLs.
  */
 import { createReadStream } from 'node:fs'
-import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -151,11 +152,26 @@ async function cached(key, ttlMs, produce) {
   return promise
 }
 
+const coverSources = new Map()
+const SERIES_ID = /^[0-9]{1,32}$/
+
+/** Only URLs published in known catalog fields are eligible for proxying. */
+function rememberCover(seriesId, source) {
+  const url = validatedCoverUrl(source)
+  if (!SERIES_ID.test(seriesId) || !url) return false
+  coverSources.delete(seriesId)
+  coverSources.set(seriesId, url.href)
+  if (coverSources.size > 2048) coverSources.delete(coverSources.keys().next().value)
+  return true
+}
+
 /** Project one series record onto what the panel renders. */
 function shapeSeries(record) {
   if (!record) return null
+  const seriesId = String(record.series_id ?? '')
   return {
-    seriesId: String(record.series_id ?? ''),
+    seriesId,
+    hasCover: rememberCover(seriesId, record.series_cover),
     title: record.series_name ?? record.series_title ?? '',
     cover: record.series_cover ?? '',
     intro: record.series_intro ?? '',
@@ -245,8 +261,10 @@ async function loadBrowse(type, page, tag) {
 
 /** Project one ranking row onto what the panel renders. */
 function shapeRankRow(row) {
+  const seriesId = String(row.seriesId ?? row.id ?? '')
   return {
-    seriesId: String(row.seriesId ?? row.id ?? ''),
+    seriesId,
+    hasCover: rememberCover(seriesId, row.cover),
     title: row.title ?? '',
     cover: row.cover ?? '',
     intro: row.description ?? '',
@@ -357,28 +375,62 @@ function listDefinitions(streams) {
   return seen
 }
 
-/** A deterministic cache name for one cover URL; keeps the panel on same-origin URLs. */
-function coverPathOf(rawUrl) {
-  const digest = createHash('sha1').update(String(rawUrl)).digest('hex').slice(0, 16)
-  return join(COVER_DIR, digest)
+const COVER_LIMIT = 2 * 1024 * 1024
+const COVER_HOST = /^(?:p\d+-(?:novel(?:-seo|-sign)?\.byteimg\.com|reading-sign\.fqnovelpic\.com)|novel\d+\.ugurl\.cn)$/
+
+function validatedCoverUrl(source) {
+  if (typeof source !== 'string' || source.length > 4096) return null
+  try {
+    const url = new URL(source)
+    return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
+      COVER_HOST.test(url.hostname) ? url : null
+  } catch {
+    return null
+  }
 }
 
-/** Cache one cover image locally and return its path plus the upstream content type. */
-async function ensureCover(rawUrl) {
-  if (!/^https:\/\//.test(String(rawUrl ?? ''))) throw new Error('bad cover url')
-  const file = coverPathOf(rawUrl)
-  const existing = await stat(file).catch(() => null)
-  if (existing && existing.size > 0) return { file, contentType: guessCoverType(rawUrl) }
+function imageType(bytes) {
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg'
+  if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png'
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  if (['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) return 'image/gif'
+  if (['ftypavif', 'ftypavis'].includes(bytes.toString('ascii', 4, 12))) return 'image/avif'
+  return null
+}
 
-  return cached('cover:' + rawUrl, 60 * 60 * 1000, async () => {
+async function ensureCover(rawUrl) {
+  const url = validatedCoverUrl(rawUrl)
+  if (!url) throw new Error('invalid cover source')
+  const digest = createHash('sha256').update(url.href).digest('hex')
+
+  return cached('cover:' + digest, 0, async () => {
     await mkdir(COVER_DIR, { recursive: true })
-    const response = await fetch(rawUrl, {
-      headers: { 'user-agent': UA, referer: ORIGIN + '/' },
-      signal: AbortSignal.timeout(20000),
+    const types = ['jpeg', 'png', 'webp', 'gif', 'avif']
+    for (const type of types) {
+      const file = join(COVER_DIR, digest + '.' + type)
+      const info = await stat(file).catch(() => null)
+      if (info?.isFile() && info.size > 0 && info.size <= COVER_LIMIT) return { file, contentType: 'image/' + type }
+    }
+    const response = await fetch(url, {
+      headers: { 'user-agent': UA, referer: ORIGIN + '/', accept: 'image/*' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
     })
-    if (!response.ok) throw new Error('cover fetch answered ' + response.status)
-    const bytes = Buffer.from(await response.arrayBuffer())
-    const contentType = response.headers.get('content-type') || guessCoverType(rawUrl)
+    if (!response.ok || Number(response.headers.get('content-length')) > COVER_LIMIT) {
+      await response.body?.cancel()
+      throw new Error('cover response rejected')
+    }
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body ?? []) {
+      size += chunk.length
+      if (size > COVER_LIMIT) throw new Error('cover exceeds size limit')
+      chunks.push(chunk)
+    }
+    const bytes = Buffer.concat(chunks, size)
+    const contentType = imageType(bytes)
+    if (!contentType) throw new Error('unsupported cover format')
+    const file = join(COVER_DIR, digest + '.' + contentType.slice(6))
     const temp = file + '.part'
     try {
       await writeFile(temp, bytes)
@@ -390,12 +442,6 @@ async function ensureCover(rawUrl) {
       throw error
     }
   })
-}
-
-/** The site serves cover images without a reliable suffix; fall back on the URL. */
-function guessCoverType(rawUrl) {
-  if (/\.(png|webp)(\?|$)/i.test(rawUrl)) return 'image/' + (/\.png/i.test(rawUrl) ? 'png' : 'webp')
-  return 'image/jpeg'
 }
 
 /** Keep the newest N cover images and drop the rest. */
@@ -417,23 +463,47 @@ async function pruneCovers() {
   }
 }
 
-/** Keep the newest N decrypted episodes and drop the rest. */
+const MEDIA_MAX_BYTES = 2 * 1024 ** 3
+const mediaPending = new Map()
+const mediaReaders = new Map()
+const mediaEvictions = new Map()
+let mediaPrune = Promise.resolve()
+let deferredMediaPrune = false
+
+function scheduleMediaPrune() {
+  mediaPrune = mediaPrune.then(pruneMedia).catch(() => {})
+}
+
 async function pruneMedia() {
-  try {
-    const names = await readdir(MEDIA_DIR)
-    if (names.length <= MEDIA_KEEP) return
-    const entries = []
-    for (const name of names) {
-      if (!name.endsWith('.mp4')) continue
-      const info = await stat(join(MEDIA_DIR, name)).catch(() => null)
-      if (info) entries.push({ name, at: info.mtimeMs })
+  deferredMediaPrune = false
+  const names = await readdir(MEDIA_DIR)
+  const entries = []
+  for (const name of names) {
+    if (!/^\d{1,32}-\d{3,4}p\.mp4$/.test(name)) continue
+    const file = join(MEDIA_DIR, name)
+    const info = await stat(file).catch(() => null)
+    if (info?.isFile()) entries.push({ file, at: info.mtimeMs, size: info.size })
+  }
+  entries.sort((a, b) => a.at - b.at)
+  let total = entries.reduce((sum, entry) => sum + entry.size, 0)
+  let count = entries.length
+  for (const entry of entries) {
+    if (count <= MEDIA_KEEP && total <= MEDIA_MAX_BYTES) break
+    if (mediaReaders.has(entry.file)) {
+      deferredMediaPrune = true
+      continue
     }
-    entries.sort((a, b) => b.at - a.at)
-    for (const entry of entries.slice(MEDIA_KEEP)) {
-      await rm(join(MEDIA_DIR, entry.name), { force: true }).catch(() => {})
+    const eviction = rm(entry.file, { force: true })
+    mediaEvictions.set(entry.file, eviction)
+    try {
+      await eviction
+      count--
+      total -= entry.size
+    } catch {
+      // Retry on the next cleanup if the file is locked by another process.
+    } finally {
+      mediaEvictions.delete(entry.file)
     }
-  } catch {
-    /* Nothing cached yet. */
   }
 }
 
@@ -441,15 +511,12 @@ async function pruneMedia() {
  * Produce one decrypted, playable MP4 for an episode and return its path.
  * The content key stays in this process; the page only ever sees this Host's URL.
  */
-async function ensureMedia(episodeId, definition) {
-  if (!/^[0-9]{1,32}$/.test(String(episodeId))) throw new Error('bad episode id')
-  const def = typeof definition === 'string' && definition !== '' ? definition : '360p'
-  if (!/^[0-9]{3,4}p$/.test(def)) throw new Error('bad definition ' + def)
-  const file = join(MEDIA_DIR, episodeId + '-' + def + '.mp4')
-  const existing = await stat(file).catch(() => null)
-  if (existing && existing.size > 1024) return file
-
-  return cached('media:' + episodeId + ':' + def, 30 * 60 * 1000, async () => {
+async function ensureMedia(file, episodeId, def) {
+  const ongoing = mediaPending.get(file)
+  if (ongoing) return ongoing
+  const produce = (async () => {
+    const existing = await stat(file).catch(() => null)
+    if (existing?.isFile() && existing.size > 0) return
     await mkdir(MEDIA_DIR, { recursive: true })
     const temp = file + '.part'
     try {
@@ -472,14 +539,79 @@ async function ensureMedia(episodeId, definition) {
 
       await writeFile(temp, output)
       await rename(temp, file)
-      pruneMedia().catch(() => {})
-      return file
+      scheduleMediaPrune()
     } catch (error) {
-      // Never leave a half-written decrypt behind; it would shadow a retry forever.
+      // Never leave a half-written file behind.
       await rm(temp, { force: true }).catch(() => {})
       throw error
     }
-  })
+  })()
+  mediaPending.set(file, produce)
+  try {
+    await produce
+  } finally {
+    mediaPending.delete(file)
+  }
+}
+
+/** Ignore malformed, unsupported or multi-range requests. */
+function mediaRange(value, size) {
+  const match = typeof value === 'string' ? /^bytes=(\d*)-(\d*)$/i.exec(value.trim()) : null
+  if (!match || (!match[1] && !match[2])) return null
+  if (!match[1]) {
+    const length = Number(match[2])
+    return length > 0 && size > 0 ? { start: Math.max(0, size - length), end: size - 1 } : false
+  }
+  const start = Number(match[1])
+  const end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1
+  return start <= end ? { start, end } : false
+}
+
+async function serveMedia(request, response, episodeId, definition) {
+  const def = definition || '360p'
+  if (!/^[0-9]{1,32}$/.test(episodeId) || !/^[0-9]{3,4}p$/.test(def)) {
+    return sendJson(response, 400, { error: 'invalid media parameters' })
+  }
+  const method = request.method ?? 'GET'
+  if (method !== 'GET' && method !== 'HEAD') {
+    response.writeHead(405, { allow: 'GET, HEAD' })
+    return response.end()
+  }
+  const file = join(MEDIA_DIR, episodeId + '-' + def + '.mp4')
+  mediaReaders.set(file, (mediaReaders.get(file) ?? 0) + 1)
+  let handle
+  try {
+    await mediaEvictions.get(file)?.catch(() => {})
+    await ensureMedia(file, episodeId, def)
+    if (response.destroyed) return
+    handle = await open(file, 'r')
+    const info = await handle.stat()
+    const now = new Date()
+    await utimes(file, now, now).catch(() => {})
+    const range = method === 'GET' && !request.headers['if-range'] ? mediaRange(request.headers.range, info.size) : null
+    if (range === false) {
+      response.writeHead(416, { 'content-range': 'bytes */' + info.size, 'accept-ranges': 'bytes' })
+      return response.end()
+    }
+    const headers = {
+      'content-type': 'video/mp4',
+      'accept-ranges': 'bytes',
+      'cache-control': 'private, max-age=3600',
+      'content-length': range ? range.end - range.start + 1 : info.size,
+    }
+    if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${info.size}`
+    response.writeHead(range ? 206 : 200, headers)
+    if (method === 'HEAD') return response.end()
+    await pipeline(handle.createReadStream(range ?? {}), response)
+  } finally {
+    await handle?.close().catch(() => {})
+    const remaining = mediaReaders.get(file) - 1
+    if (remaining) mediaReaders.set(file, remaining)
+    else {
+      mediaReaders.delete(file)
+      if (deferredMediaPrune) scheduleMediaPrune()
+    }
+  }
 }
 
 /** The definitions the SDK exposes for one episode. */
@@ -571,45 +703,27 @@ async function route(request, response) {
     if (path === '/media') {
       const episodeId = url.searchParams.get('episode_id') ?? url.searchParams.get('episodeId') ?? ''
       const definition = url.searchParams.get('definition') ?? ''
-      const file = await ensureMedia(episodeId, definition)
-      const info = await stat(file)
-      const range = request.headers.range
-      const headers = {
-        'content-type': 'video/mp4',
-        'accept-ranges': 'bytes',
-        'cache-control': 'private, max-age=3600',
-      }
-      if (range) {
-        const match = /bytes=(\d*)-(\d*)/.exec(range)
-        const start = match && match[1] ? Number(match[1]) : 0
-        const end = match && match[2] ? Math.min(Number(match[2]), info.size - 1) : info.size - 1
-        if (start > end || start >= info.size) {
-          response.writeHead(416, { 'content-range': 'bytes */' + info.size })
-          response.end()
-          return
-        }
-        response.writeHead(206, {
-          ...headers,
-          'content-length': end - start + 1,
-          'content-range': 'bytes ' + start + '-' + end + '/' + info.size,
-        })
-        createReadStream(file, { start, end }).pipe(response)
-        return
-      }
-      response.writeHead(200, { ...headers, 'content-length': info.size })
-      createReadStream(file).pipe(response)
-      return
+      return await serveMedia(request, response, episodeId, definition)
     }
     if (path === '/streams') {
       const episodeId = url.searchParams.get('episode_id') ?? url.searchParams.get('episodeId') ?? ''
       return sendJson(response, 200, await loadStreams(episodeId))
     }
     if (path === '/cover') {
-      const rawUrl = url.searchParams.get('url') ?? ''
-      const { file, contentType } = await ensureCover(rawUrl)
+      const seriesId = url.searchParams.get('series_id') ?? ''
+      if (!SERIES_ID.test(seriesId)) return sendJson(response, 400, { error: 'invalid series id' })
+      let source = coverSources.get(seriesId)
+      if (!source) {
+        const { series } = await cached('detail:' + seriesId, TTL.detail, () => loadDetail(seriesId))
+        if (series.seriesId === seriesId && rememberCover(seriesId, series.cover)) source = coverSources.get(seriesId)
+      }
+      if (!source) return sendJson(response, 404, { error: 'cover unavailable' })
+      const { file, contentType } = await ensureCover(source)
       const info = await stat(file)
       response.writeHead(200, {
         'content-type': contentType,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
         'cache-control': 'private, max-age=86400',
         'content-length': info.size,
       })
@@ -618,6 +732,8 @@ async function route(request, response) {
     }
     return sendJson(response, 404, { error: 'unknown endpoint ' + path })
   } catch (error) {
+    if (response.destroyed) return
+    if (response.headersSent) return response.destroy(error)
     return sendJson(response, 502, { error: String(error?.message ?? error) })
   }
 }
